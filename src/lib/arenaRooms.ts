@@ -150,6 +150,14 @@ export type ArenaRoom = {
   partyRevealedOptionId: string | null;
   quizQuestions: DuelQuizQuestion[];
   players: ArenaRoomPlayer[];
+  publicLobby?: { playerCount: number; hostDisplayName: string; hostIsGuest: boolean; viewerIsMember: boolean };
+};
+
+type ArenaPublicSummary = {
+  room_id: string; mode: ArenaRoomMode; status: string; album_id: string | null;
+  album_name: string | null; artist_name: string | null; artwork_url: string | null;
+  max_players: number; expires_at: string; player_count: number; host_display_name: string;
+  host_is_guest: boolean; viewer_is_member: boolean;
 };
 
 export type ArenaInvite = {
@@ -169,6 +177,7 @@ export type ArenaInvite = {
   hostIsGuest: boolean;
   playerCount: number;
   expiresAt: string | null;
+  viewerIsMember?: boolean;
 };
 
 type ArenaRoomRow = {
@@ -480,7 +489,8 @@ export async function fetchOpenDuelRooms(mode: ArenaRoomMode = "duel") {
     .in("mode", mode === "party_mode" ? ["party_mode"] : ["duel", "group_lobby"])
     .eq("status", "waiting")
     .eq("is_private", false)
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(100);
 
   if (roomsError) {
     return { rooms: [], error: roomsError.message };
@@ -493,19 +503,17 @@ export async function fetchOpenDuelRooms(mode: ArenaRoomMode = "duel") {
     return { rooms, error: null };
   }
 
-  const { data: playersData, error: playersError } = await supabase
-    .from("arena_room_players")
-    .select("*")
-    .in("room_id", roomIds)
-    .is("left_at", null)
-    .order("joined_at", { ascending: true });
-
-  if (playersError) {
-    return { rooms, error: playersError.message };
-  }
-
+  const { data, error } = await supabase.rpc("get_public_arena_room_summaries", { target_room_ids: roomIds });
+  if (error) return { rooms: [], error: error.message };
+  const summaries = new Map(((data ?? []) as ArenaPublicSummary[]).map(row => [row.room_id, row]));
   return {
-    rooms: attachPlayers(rooms, (playersData || []) as ArenaRoomPlayerRow[]),
+    rooms: rooms.flatMap(room => {
+      const row = summaries.get(room.id);
+      return row?.status === "waiting" ? [{...room, publicLobby: {
+        playerCount: row.player_count, hostDisplayName: row.host_display_name,
+        hostIsGuest: row.host_is_guest, viewerIsMember: row.viewer_is_member,
+      }}] : [];
+    }),
     error: null,
   };
 }
@@ -718,21 +726,19 @@ export async function fetchArenaInvite(inviteCode: string) {
 
   const publicRoomId = publicPartyInviteId(inviteCode);
   if (publicRoomId) {
-    const { room } = await fetchArenaRoom(publicRoomId, "public-party");
-    if (!room || room.isPrivate || room.mode !== "party_mode") {
+    const { data, error } = await supabase.rpc("get_public_arena_room_summaries", { target_room_ids: [publicRoomId] });
+    if (error) return { invite: null, error: getFriendlyArenaError(error.message) };
+    const room = (data as ArenaPublicSummary[] | null)?.[0];
+    if (!room || room.mode !== "party_mode") {
       return { invite: null, error: "This public Party room is unavailable." };
     }
-    const host = room.players.find(player => player.userId === room.hostUserId);
-    const hostIsGuest = Boolean(getStoredArenaGuestId(host?.username, host?.displayName));
     const invite: ArenaInvite = {
-      roomId: room.id, mode: room.mode, status: room.status, albumId: room.albumId,
-      albumName: room.albumName, artistName: room.artistName, artworkUrl: room.artworkUrl,
-      maxPlayers: room.maxPlayers, isPrivate: false, inviteCode: publicRoomId,
-      hostUserId: room.hostUserId, hostDisplayName: host?.displayName || "Party Host",
-      hostUsername: hostIsGuest ? null : host?.username || null,
-      hostIsGuest,
-      playerCount: room.players.filter(player => !player.leftAt && !["left", "cancelled", "forfeit"].includes(player.resultStatus)).length,
-      expiresAt: room.expiresAt,
+      roomId: room.room_id, mode: room.mode, status: room.status, albumId: room.album_id || "",
+      albumName: room.album_name || "Unknown album", artistName: room.artist_name || "Unknown artist",
+      artworkUrl: room.artwork_url || "", maxPlayers: room.max_players, isPrivate: false, inviteCode: publicRoomId,
+      hostUserId: "", hostDisplayName: room.host_display_name, hostUsername: null,
+      hostIsGuest: room.host_is_guest, playerCount: room.player_count, expiresAt: room.expires_at,
+      viewerIsMember: room.viewer_is_member,
     };
     return { invite, error: null };
   }
@@ -901,7 +907,7 @@ export async function joinArenaRoomByInvite({
     : fetchArenaRoom(joinedRoom.room.id);
 }
 
-export async function fetchArenaRoom(roomId: string, scope?: "public-party") {
+export async function fetchArenaRoom(roomId: string) {
   if (!supabase) {
     return { room: null, error: "Supabase is not configured yet." };
   }
@@ -910,11 +916,13 @@ export async function fetchArenaRoom(roomId: string, scope?: "public-party") {
     .from("arena_rooms")
     .select("*")
     .eq("id", roomId);
-  if (scope === "public-party") query.eq("is_private", false).eq("mode", "party_mode");
-  const { data: roomData, error: roomError } = await query.single();
+  const { data: roomData, error: roomError } = await query.maybeSingle();
 
-  if (roomError || !roomData) {
-    return { room: null, error: roomError?.message || "Room not found." };
+  if (roomError) {
+    return { room: null, error: roomError.message };
+  }
+  if (!roomData) {
+    return { room: null, error: "Room not found.", unavailable: true as const };
   }
 
   const room = mapRoomRow(roomData as ArenaRoomRow);
@@ -1818,19 +1826,6 @@ export async function endArenaRoom(roomId: string) {
   });
 
   return { error: getFriendlyArenaError(error?.message) || null };
-}
-
-function attachPlayers(rooms: ArenaRoom[], players: ArenaRoomPlayerRow[]) {
-  return rooms.map((room) => ({
-    ...room,
-    players: ensureUniqueGuestLobbyNames(
-      dedupeActivePlayers(
-        players
-          .filter((player) => player.room_id === room.id)
-          .map(mapPlayerRow)
-      )
-    ),
-  }));
 }
 
 function ensureUniqueGuestLobbyNames(players: ArenaRoomPlayer[]) {

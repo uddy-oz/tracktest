@@ -337,18 +337,22 @@ function GlobalArena({
           className={rankingMode === "solo" ? "active" : ""}
           onClick={() => setRankingMode("solo")}
         >
-          Solo Rankings
+          Solo &amp; Overall
         </button>
       </div>
 
       {rankingMode === "multiplayer" ? (
+        <>
+        <p className="empty-stats">Multiplayer rankings use server-scored match results.</p>
         <MultiplayerRankings
           key={`multiplayer-${progressionRevision}`}
           currentUserId={currentUserId}
           onOpenProfile={onOpenProfile}
         />
+        </>
       ) : (
         <>
+      <p className="empty-stats">Solo scores are reported by the player’s browser and are not independently verified. Overall rankings include historical Solo and multiplayer results.</p>
       <div className="leaderboard-sections global-leaderboard-sections">
         <div className="leaderboard-panel leaderboard-panel-overall">
           <h2>Overall Points</h2>

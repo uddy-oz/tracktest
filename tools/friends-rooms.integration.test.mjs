@@ -68,6 +68,126 @@ const activate=(actor, state, id, players)=>actor.client.rpc("activate_friends_q
 });
 const ready=(state, actor)=>value(actor.client.rpc("set_arena_lobby_ready",{target_room_id:state.id,target_ready:true}));
 
+const roster=(client,id)=>value(client.from("arena_room_players").select("id").eq("room_id", id));
+const summaries=(client,...ids)=>value(client.rpc("get_public_arena_room_summaries",{target_room_ids:ids}));
+
+test("public waiting rooms disclose occupancy, not the roster, until a player joins", {skip:!configured}, async()=>{
+  const host=await player("Public privacy host",true);
+  const guest=await player("Public privacy guest",true);
+  const registered=await player("Public privacy registered");
+  const visitor=createClient(url,anon,opts);
+  const state=await room(await create(host,false));
+  for(const client of [guest.client,registered.client,visitor]){
+    const [summary]=await summaries(client,state.id);
+    assert.equal(summary.player_count,1);
+    assert.equal(summary.host_is_guest,true);
+    assert.equal(summary.viewer_is_member,false);
+    assert.equal("host_user_id" in summary,false);
+    assert.equal("invite_code" in summary,false);
+  }
+  assert.deepEqual(await roster(guest.client,state.id),[]);
+  assert.deepEqual(await roster(registered.client,state.id),[]);
+  assert.ok((await visitor.from("arena_room_players").select("id").eq("room_id",state.id)).error);
+  assert.equal(await value(join(state,guest)),state.id);
+  assert.equal((await roster(host.client,state.id)).length,2);
+  assert.equal((await roster(guest.client,state.id)).length,2);
+  assert.deepEqual(await roster(registered.client,state.id),[]);
+  assert.equal((await summaries(guest.client,state.id))[0].viewer_is_member,true);
+  await start(state,host,[host,guest],await stage(state,host));
+  assert.deepEqual(await summaries(registered.client,state.id),[]);
+  assert.equal((await summaries(guest.client,state.id))[0].status,"active");
+});
+
+test("private invite preview does not grant roster or room access and former guests lose peer rows", {skip:!configured}, async()=>{
+  const host=await player("Private privacy host");
+  const guest=await player("Private privacy guest",true);
+  const other=await player("Private privacy registered");
+  const visitor=createClient(url,anon,opts);
+  const state=await room(await create(host,true));
+  assert.deepEqual(await summaries(visitor,state.id),[]);
+  assert.deepEqual(await summaries(guest.client,state.id),[]);
+  const invite=await value(visitor.rpc("get_arena_invite",{target_invite_code:state.invite_code}));
+  assert.equal(invite[0].room_id,state.id);
+  assert.equal(invite[0].player_count,1);
+  for(const client of [guest.client,other.client]){
+    assert.deepEqual(await roster(client,state.id),[]);
+    assert.deepEqual(await value(client.from("arena_rooms").select("id").eq("id",state.id)),[]);
+  }
+  assert.equal(await value(join(state,guest)),state.id);
+  assert.equal((await roster(guest.client,state.id)).length,2);
+  assert.deepEqual(await roster(other.client,state.id),[]);
+  assert.equal(await value(other.client.rpc("is_arena_room_player",{
+    target_room_id:state.id,target_user_id:guest.id,
+  })),false);
+  assert.equal(await value(guest.client.rpc("is_arena_room_player",{
+    target_room_id:state.id,target_user_id:guest.id,
+  })),true);
+  await value(guest.client.rpc("leave_arena_room",{target_room_id:state.id}));
+  const remaining=await value(guest.client.from("arena_room_players").select("user_id").eq("room_id",state.id));
+  assert.ok(remaining.every(row=>row.user_id===guest.id));
+  assert.deepEqual(await value(guest.client.from("arena_rooms").select("id").eq("id",state.id)),[]);
+  assert.equal(await value(join(state,guest)),state.id);
+  assert.equal((await roster(guest.client,state.id)).length,2);
+});
+
+test("Realtime sends private roster changes to the enrolled guest, not an unrelated account", {skip:!configured}, async()=>{
+  const host=await player("Realtime privacy host");
+  const guest=await player("Realtime privacy guest",true);
+  const other=await player("Realtime privacy registered");
+  const state=await room(await create(host,true));
+  assert.equal(await value(join(state,guest)),state.id);
+  const channels=[];
+  const events={guest:0,other:0};
+  const hostUpdates={guest:[],other:[]};
+  try {
+    for(const actor of [guest,other]){
+      const {session}=await value(actor.client.auth.getSession());
+      assert.ok(session?.access_token);
+      await actor.client.realtime.setAuth(session.access_token);
+    }
+    await Promise.all([[guest,"guest"],[other,"other"]].map(([actor,label])=>new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(Error("Local Realtime subscription timed out")),12000);
+      const channel=actor.client.channel(`roster-privacy-${state.id}-${label}`).on("postgres_changes",{
+        event:"UPDATE",schema:"public",table:"arena_room_players",filter:`room_id=eq.${state.id}`,
+      },({new: row})=>{
+        events[label]++;
+        if(row.user_id===host.id) hostUpdates[label].push(row.lobby_ready);
+      }).subscribe((status,error)=>{
+        if(status==="SUBSCRIBED"){clearTimeout(timer);resolve();}
+        if(status==="CHANNEL_ERROR" || status==="TIMED_OUT"){
+          clearTimeout(timer);
+          reject(new Error(`Local Realtime ${label}: ${status}`,{cause:error}));
+        }
+      });
+      channels.push([actor.client,channel]);
+    })));
+    await value(host.client.rpc("set_arena_lobby_ready",{target_room_id:state.id,target_ready:true}));
+    for(let i=0;i<60 && events.guest===0;i++) await new Promise(resolve=>setTimeout(resolve,200));
+    assert.ok(events.guest>0,"member must still receive the roster update");
+    await new Promise(resolve=>setTimeout(resolve,500));
+    assert.equal(events.other,0,"nonmember must not receive the roster update");
+    assert.ok(hostUpdates.guest.includes(true),"the member channel must see the host's ready transition");
+
+    // Keep both sockets open to exercise a tab with a stale membership snapshot.
+    await value(guest.client.rpc("leave_arena_room",{target_room_id:state.id}));
+    assert.deepEqual(await value(guest.client.from("arena_rooms").select("id").eq("id",state.id)),[]);
+    const remaining=await value(guest.client.from("arena_room_players").select("user_id").eq("room_id",state.id));
+    assert.ok(remaining.every(row=>row.user_id===guest.id));
+    await value(host.client.rpc("set_arena_lobby_ready",{target_room_id:state.id,target_ready:false}));
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    assert.deepEqual(hostUpdates.guest,[true],"an open channel must lose peer updates when membership ends");
+    assert.equal(events.other,0,"the unrelated channel remains private");
+
+    assert.equal(await value(join(state,guest)),state.id);
+    await value(host.client.rpc("set_arena_lobby_ready",{target_room_id:state.id,target_ready:true}));
+    for(let i=0;i<60 && hostUpdates.guest.length<2;i++) await new Promise(resolve=>setTimeout(resolve,200));
+    assert.deepEqual(hostUpdates.guest,[true,true],"the retained channel recovers only after an authorized rejoin");
+    assert.equal(events.other,0,"rejoin must not grant another account access");
+  } finally {
+    await Promise.all(channels.map(([client,channel])=>client.removeChannel(channel)));
+  }
+});
+
 async function start(state, host, members, id) {
   for(const p of members)await ready(state,p);
   await value(activate(host,state,id,members));

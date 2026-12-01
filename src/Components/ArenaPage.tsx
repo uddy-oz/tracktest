@@ -77,6 +77,12 @@ import {
   getCompetitiveRoundKey,
 } from "../lib/arenaRoundLifecycle";
 import { isOlderArenaRoomSnapshot } from "../lib/arenaRoomSnapshots";
+import {
+  createArenaRoomRefreshQueue,
+  hasLiveArenaMembership,
+  isLiveArenaRoom,
+  type ArenaRoomRefreshSource,
+} from "../lib/arenaRoomRefresh";
 import { changeWaitingArenaAlbum } from "../lib/arenaRooms";
 import { ArenaSoundCueLedger } from "../lib/arenaSoundCues";
 import {
@@ -163,6 +169,7 @@ const REVEAL_NEXT_QUESTION_DELAY_MS = 2500;
 const REVEAL_COUNTDOWN_SECONDS = Math.ceil(REVEAL_NEXT_QUESTION_DELAY_MS / 1000);
 const CLIP_LENGTH_SECONDS = 5;
 const DUEL_ROOM_REFRESH_MS = 1000;
+const QUIET_ROOM_REFRESH_MS = 4000;
 const DUEL_OPEN_ROOM_REFRESH_MS = 12000;
 const ARENA_PRESENCE_HEARTBEAT_MS = 8000;
 const AUDIO_BLOCKED_SKIP_DELAY_MS = 3500;
@@ -347,10 +354,6 @@ function ArenaPage({
   const [startError, setStartError] = useState("");
   const [albumPlaybackError, setAlbumPlaybackError] = useState(false);
   const [isConfirmingEndLobby, setIsConfirmingEndLobby] = useState(false);
-  const [onlinePlayerIds, setOnlinePlayerIds] = useState<Set<string>>(
-    () => new Set()
-  );
-  const [isPresenceSynced, setIsPresenceSynced] = useState(false);
   const [stageRoomId, setStageRoomId] = useState<string | null>(null);
   const startRequestInFlightRef = useRef(false);
   const canShowRoomDialogs = Boolean(session?.user) && !isGuestNamePromptOpen;
@@ -463,6 +466,12 @@ function ArenaPage({
   const activeRoomIdRef = useRef<string | null>(null);
   const activeRoomSnapshotRef = useRef<ArenaRoom | null>(null);
   const activeRoomRefreshRequestRef = useRef(0);
+  const roomRefreshQueueRef = useRef<{
+    roomId: string;
+    userId: string;
+    queue: ReturnType<typeof createArenaRoomRefreshQueue>;
+  } | null>(null);
+  const roomSocketConnectedRef = useRef(false);
   const activeQuestionRunKeyRef = useRef("");
   const arenaAudioControllerRef = useRef<ArenaAudioController | null>(null);
   const albumSearchRequestRef = useRef<AbortController | null>(null);
@@ -757,67 +766,69 @@ function ArenaPage({
     return () => window.clearInterval(refreshId);
   }, [activeRoom, activeArenaMode]);
 
+  const watchedRoomId = activeRoom?.id;
+  const watchedUserId = session?.user.id;
+  const watchRoomChanges = isLiveArenaRoom(activeRoom?.status);
+
   useEffect(() => {
-    if (!activeRoom) {
+    if (!watchedRoomId || !watchedUserId) {
       activeRoundKeyRef.current = "";
       return;
     }
 
+    let lastPollAt = 0;
     const refreshId = window.setInterval(() => {
-      if (navigator.onLine) {
-        void refreshActiveRoom(false, "poll");
-      }
+      const status = activeRoomSnapshotRef.current?.status;
+      if (!navigator.onLine || (document.hidden && status !== "active" && status !== "starting")) return;
+      const interval = status === "finished" || (status === "waiting" && roomSocketConnectedRef.current)
+        ? QUIET_ROOM_REFRESH_MS : DUEL_ROOM_REFRESH_MS;
+      const now = Date.now();
+      if (now - lastPollAt < interval) return;
+      lastPollAt = now;
+      void refreshActiveRoom(false, "poll");
     }, DUEL_ROOM_REFRESH_MS);
 
     const handleOnline = () => void refreshActiveRoom(false, "online");
+    const handleVisible = () => {
+      if (!document.hidden && navigator.onLine) void refreshActiveRoom(false, "visible");
+    };
     window.addEventListener("online", handleOnline);
+    document.addEventListener("visibilitychange", handleVisible);
 
     return () => {
       window.clearInterval(refreshId);
       window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisible);
+      const queue = roomRefreshQueueRef.current;
+      if (queue?.roomId === watchedRoomId && queue.userId === watchedUserId) {
+        queue.queue.close();
+        roomRefreshQueueRef.current = null;
+      }
     };
-  }, [activeRoom?.id]);
+  }, [watchedRoomId, watchedUserId]);
 
   useEffect(() => {
     const client = supabase;
+    if (!client || !watchedRoomId || !watchedUserId || !watchRoomChanges) return;
 
-    if (
-      !client ||
-      !activeRoom ||
-      !session?.user.id ||
-      !["waiting", "starting", "active"].includes(activeRoom.status)
-    ) {
-      return;
-    }
-
+    let disposed = false;
+    const handleChange = () => {
+      const status = activeRoomSnapshotRef.current?.status;
+      if (!disposed && (!document.hidden || status === "starting" || status === "active")) {
+        void refreshActiveRoom(false, "realtime");
+      }
+    };
     const channel = client
-      .channel(`arena-game-${activeRoom.id}`, {
-        config: { presence: { key: session.user.id } },
-      })
-      .on("presence", { event: "sync" }, () => {
-        const presenceState = channel.presenceState<{
-          userId?: string;
-        }>();
-        const nextOnlinePlayerIds = new Set(
-          Object.values(presenceState)
-            .flat()
-            .map((presence) => presence.userId)
-            .filter((userId): userId is string => Boolean(userId))
-        );
-        setOnlinePlayerIds(nextOnlinePlayerIds);
-        setIsPresenceSynced(true);
-      })
+      .channel(`arena-game-${watchedRoomId}-${crypto.randomUUID()}`)
       .on(
         "postgres_changes",
         {
           event: "UPDATE",
           schema: "public",
           table: "arena_rooms",
-          filter: `id=eq.${activeRoom.id}`,
+          filter: `id=eq.${watchedRoomId}`,
         },
-        () => {
-          void refreshActiveRoom(false, "realtime");
-        }
+        handleChange
       )
       .on(
         "postgres_changes",
@@ -825,28 +836,23 @@ function ArenaPage({
           event: "*",
           schema: "public",
           table: "arena_room_players",
-          filter: `room_id=eq.${activeRoom.id}`,
+          filter: `room_id=eq.${watchedRoomId}`,
         },
-        () => {
-          void refreshActiveRoom(false, "realtime");
-        }
+        handleChange
       )
       .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          void channel.track({
-            userId: session.user.id,
-            connectedAt: new Date().toISOString(),
-          });
-        }
+        if (disposed) return;
+        roomSocketConnectedRef.current = status === "SUBSCRIBED";
+        // The SDK retries this channel. A fresh read covers changes missed while disconnected.
+        handleChange();
       });
 
     return () => {
-      setIsPresenceSynced(false);
-      setOnlinePlayerIds(new Set());
-      void channel.untrack();
+      disposed = true;
+      roomSocketConnectedRef.current = false;
       void client.removeChannel(channel);
     };
-  }, [activeRoom?.id, activeRoom?.status, session?.user.id]);
+  }, [watchedRoomId, watchedUserId, watchRoomChanges]);
 
   useEffect(() => {
     if (
@@ -3651,7 +3657,7 @@ function ArenaPage({
       .unlockFromUserGesture()
       .then(setIsArenaAudioUnlocked);
 
-    const isAlreadyInRoom = room.players.some(
+    const isAlreadyInRoom = room.publicLobby?.viewerIsMember || room.players.some(
       (player) => player.userId === session.user.id
     );
 
@@ -3664,7 +3670,7 @@ function ArenaPage({
       return;
     }
 
-    if (getPresentPlayers(room).length >= room.maxPlayers) {
+    if ((room.publicLobby?.playerCount ?? getPresentPlayers(room).length) >= room.maxPlayers) {
       setMessage("Room full.");
       return;
     }
@@ -3787,22 +3793,40 @@ function ArenaPage({
 
   async function refreshActiveRoom(
     showMessage = true,
-    source: "manual" | "poll" | "realtime" | "online" = "manual"
+    source: ArenaRoomRefreshSource = "manual"
   ) {
-    if (!activeRoom) {
+    const roomId = activeRoom?.id;
+    const userId = session?.user.id;
+    if (!roomId || !userId || activeRoomIdRef.current !== roomId) return;
+
+    let watched = roomRefreshQueueRef.current;
+    if (!watched || watched.roomId !== roomId || watched.userId !== userId) {
+      watched?.queue.close();
+      const queue: ReturnType<typeof createArenaRoomRefreshQueue> = createArenaRoomRefreshQueue(({ source, showMessage }) =>
+        readActiveRoom(roomId, userId, () => roomRefreshQueueRef.current?.queue === queue, source, showMessage)
+      );
+      watched = { roomId, userId, queue };
+      roomRefreshQueueRef.current = watched;
+    }
+    await watched.queue.request({ source, showMessage });
+  }
+
+  async function readActiveRoom(
+    roomId: string,
+    userId: string,
+    isWatching: () => boolean,
+    source: ArenaRoomRefreshSource,
+    showMessage: boolean,
+  ) {
+    if (!isWatching() || activeRoomIdRef.current !== roomId || ignoredRoomIdsRef.current.has(roomId)) {
       return;
     }
 
-    const roomId = activeRoom.id;
     const requestId = ++activeRoomRefreshRequestRef.current;
-
-    if (ignoredRoomIdsRef.current.has(roomId)) {
-      return;
-    }
-
-    const { room, error } = await fetchArenaRoom(roomId);
+    const { room, error, unavailable } = await fetchArenaRoom(roomId);
 
     if (
+      !isWatching() ||
       requestId !== activeRoomRefreshRequestRef.current ||
       activeRoomIdRef.current !== roomId ||
       ignoredRoomIdsRef.current.has(roomId)
@@ -3810,7 +3834,12 @@ function ArenaPage({
       return;
     }
 
-    if (room) {
+    if (unavailable || (room && !error && isLiveArenaRoom(room.status) && !hasLiveArenaMembership(room.players, userId))) {
+      clearActiveRoomClientState(roomId, "You are no longer in this room.");
+      return;
+    }
+
+    if (room && !error) {
       const roomBeforeUpdate = activeRoomSnapshotRef.current;
       if (
         source === "poll" &&
@@ -3940,10 +3969,7 @@ function ArenaPage({
       return "LEFT" as const;
     }
 
-    if (
-      player.presenceStatus === "reconnecting" ||
-      (isPresenceSynced && !onlinePlayerIds.has(player.userId))
-    ) {
+    if (player.presenceStatus === "reconnecting") {
       return "RECONNECTING" as const;
     }
 
@@ -4357,7 +4383,7 @@ function ArenaPage({
   function getHostName(room: ArenaRoom) {
     const hostPlayer = getHostPlayer(room);
 
-    return hostPlayer?.displayName || hostPlayer?.username || "Arena host";
+    return hostPlayer?.displayName || hostPlayer?.username || room.publicLobby?.hostDisplayName || "Arena host";
   }
 
   function getPlayerAccuracy(player: ArenaRoomPlayer) {
@@ -4559,8 +4585,8 @@ function ArenaPage({
       pendingInvite?.artistName || pendingPublicRoom?.artistName || "Unknown artist";
     const artworkUrl = pendingInvite?.artworkUrl || pendingPublicRoom?.artworkUrl;
     const playerCount =
-      pendingInvite?.playerCount ||
-      (pendingPublicRoom ? getPresentPlayers(pendingPublicRoom).length : 0);
+      pendingInvite?.playerCount ??
+      (pendingPublicRoom ? pendingPublicRoom.publicLobby?.playerCount ?? getPresentPlayers(pendingPublicRoom).length : 0);
     const maxPlayers =
       pendingInvite?.maxPlayers || pendingPublicRoom?.maxPlayers || acceptModeSettings.maxPlayers;
     const isPrivate = pendingInvite?.isPrivate ?? pendingPublicRoom?.isPrivate ?? false;
@@ -4575,7 +4601,7 @@ function ArenaPage({
       ? getHostPlayer(pendingPublicRoom)
       : null;
     const hostIsGuest = Boolean(
-      pendingInvite?.hostIsGuest ||
+      pendingInvite?.hostIsGuest || pendingPublicRoom?.publicLobby?.hostIsGuest ||
         (inviteHostPlayer && isGuestArenaPlayer(inviteHostPlayer))
     );
     const isRecoverableInviteStatus = ["waiting", "starting", "active"].includes(
@@ -4583,7 +4609,8 @@ function ArenaPage({
     );
     const isAlreadyInside =
       Boolean(targetRoomId) &&
-      (activeRoom?.id === targetRoomId ||
+      (pendingInvite?.viewerIsMember || pendingPublicRoom?.publicLobby?.viewerIsMember ||
+        activeRoom?.id === targetRoomId ||
         (recoveredRoom?.id === targetRoomId &&
           isArenaRoomRecoverableForUser(recoveredRoom, session?.user.id)));
     const isHostInvite =
@@ -6385,12 +6412,12 @@ function ArenaPage({
               {rooms.map((room) => {
                 const isAlreadyInRoom = Boolean(
                   session?.user &&
-                    room.players.some(
+                    (room.publicLobby?.viewerIsMember || room.players.some(
                       (player) => player.userId === session.user.id && !player.leftAt
-                    )
+                    ))
                 );
-                const presentRoomPlayers = getPresentPlayers(room);
-                const isFull = presentRoomPlayers.length >= room.maxPlayers;
+                const playerCount = room.publicLobby?.playerCount ?? getPresentPlayers(room).length;
+                const isFull = playerCount >= room.maxPlayers;
                 const actionLabel = !session
                   ? "Login to Join"
                   : isAlreadyInRoom
@@ -6415,15 +6442,15 @@ function ArenaPage({
                       <span>{room.artistName}</span>
                       <small className="arena-room-host-line">
                         Host: {getHostName(room)}
-                        {getHostPlayer(room) &&
-                          isGuestArenaPlayer(getHostPlayer(room)!) && (
+                        {(room.publicLobby?.hostIsGuest || (getHostPlayer(room) &&
+                          isGuestArenaPlayer(getHostPlayer(room)!))) && (
                             <GuestBadge compact />
                           )}
                       </small>
                     </div>
                     <span className="duel-room-status">{room.status}</span>
                     <span className="duel-room-count">
-                      {presentRoomPlayers.length}/{room.maxPlayers}
+                      {playerCount}/{room.maxPlayers}
                     </span>
                     <button
                       type="button"

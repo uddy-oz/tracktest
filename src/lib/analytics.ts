@@ -50,7 +50,48 @@ let playerKind: PlayerKind = "signed_out";
 let excludedAccount = false;
 let acquisition: ChoiceProps | undefined;
 const seen = new Set<string>();
+const pending = new Map<string, symbol>();
+let consentEpoch = 0;
 const prefix = "stanzer.analytics.";
+
+// Normalize deployment configuration, not arbitrary tracking destinations.
+export function analyticsIngestUrl(host: string | undefined) {
+  const origin = host?.trim().replace(/\/$/, "");
+  return origin === "https://us.i.posthog.com" || origin === "https://eu.i.posthog.com"
+    ? `${origin}/i/v0/e/` : null;
+}
+
+export async function sendAnalyticsEvent(
+  url: string, payload: object, transport: typeof fetch = fetch
+) {
+  try {
+    const response = await transport(url, {
+      method: "POST", body: JSON.stringify(payload),
+      headers: { "Content-Type": "application/json" }, credentials: "omit",
+      referrerPolicy: "no-referrer", keepalive: true,
+    });
+    if (!response.ok) return false;
+    if (response.headers.get("content-type")?.includes("application/json")) {
+      const body = await response.json();
+      if (body?.status === 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rememberDelivery(id: string | undefined, persist: boolean) {
+  if (!id) return;
+  if (seen.size >= 512) seen.clear();
+  seen.add(id);
+  if (persist) {
+    try {
+      const previous = JSON.parse(localStorage.getItem(prefix + "recent_events") ?? "[]") as string[];
+      localStorage.setItem(prefix + "recent_events", JSON.stringify([...previous.slice(-255), id]));
+    } catch { /* optional browser storage */ }
+  }
+}
 
 export function analyticsAvailable() {
   const env = import.meta.env;
@@ -72,6 +113,8 @@ export function setAnalyticsConsent(allow: boolean) {
     localStorage.setItem(prefix + "consent", allow ? "yes" : "no");
     if (allow) captureAnalytics("visit", {}, "page");
     else {
+      consentEpoch++;
+      pending.clear();
       for (const key of ["browser", "recent_events", "first_game_day"]) localStorage.removeItem(prefix + key);
       sessionStorage.removeItem(prefix + "campaign");
       acquisition = undefined;
@@ -97,20 +140,14 @@ export function captureAnalytics(event: EventName, props: EventProps = {}, dedup
         window.location.origin !== "https://stanzer.app" || navigator.webdriver)) ||
         navigator.doNotTrack === "1" || localStorage.getItem(prefix + "disabled") === "1" ||
         (navigator as Navigator & {globalPrivacyControl?: boolean}).globalPrivacyControl || excludedAccount) return;
-    const key = env.VITE_POSTHOG_KEY;
-    const host = env.VITE_POSTHOG_HOST;
-    if (!localTest && (!/^phc_[A-Za-z0-9]+$/.test(key ?? "") ||
-        !["https://us.i.posthog.com", "https://eu.i.posthog.com"].includes(host))) return;
+    const key = env.VITE_POSTHOG_KEY?.trim();
+    const url = analyticsIngestUrl(env.VITE_POSTHOG_HOST);
+    if (!localTest && (!/^phc_[A-Za-z0-9]+$/.test(key ?? "") || !url)) return;
     const dedup = dedupKey && `${event}:${dedupKey}`;
-    if (dedup && seen.has(dedup)) return;
+    if (dedup && (seen.has(dedup) || pending.has(dedup))) return;
     if (dedup && persist) {
       const prior = JSON.parse(localStorage.getItem(prefix + "recent_events") ?? "[]") as string[];
       if (prior.includes(dedup)) return;
-      localStorage.setItem(prefix + "recent_events", JSON.stringify([...prior.slice(-255), dedup]));
-    }
-    if (dedup) {
-      if (seen.size >= 512) seen.clear();
-      seen.add(dedup);
     }
     let distinctId = localStorage.getItem(prefix + "browser");
     if (!distinctId || !/^[0-9a-f-]{36}$/.test(distinctId)) {
@@ -138,12 +175,20 @@ export function captureAnalytics(event: EventName, props: EventProps = {}, dedup
     }
     if (localTest) {
       window.dispatchEvent(new CustomEvent("stanzer:analytics-test", { detail: { event, distinct_id: distinctId, properties } }));
+      rememberDelivery(dedup, persist);
       return;
     }
-    void fetch(`${host}/i/v0/e/`, {
-      method: "POST", body: JSON.stringify({ api_key: key, event, distinct_id: distinctId, properties }),
-      headers: { "Content-Type": "application/json" }, credentials: "omit", referrerPolicy: "no-referrer", keepalive: true,
-    }).catch(() => {});
+    if (!url) return;
+    const epoch = consentEpoch;
+    const token = Symbol();
+    if (dedup) {
+      if (pending.size >= 256) return;
+      pending.set(dedup, token);
+    }
+    void sendAnalyticsEvent(url, { api_key: key, event, distinct_id: distinctId, properties }).then(delivered => {
+      if (dedup && pending.get(dedup) === token) pending.delete(dedup);
+      if (delivered && consentEpoch === epoch && analyticsConsent()) rememberDelivery(dedup, persist);
+    });
   } catch {
     // Analytics must not affect gameplay, including when browser storage is disabled.
   }

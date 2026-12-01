@@ -1275,7 +1275,10 @@ function Quiz({ selectedAlbum, discoverySurface, onRestartApp, onStartAlbum, onH
             </dl>
           </section>
         ) : (
-          <p className="score score-hero">Final points: {activePoints.toLocaleString()}</p>
+          <>
+            <p className="score score-hero">Final points: {activePoints.toLocaleString()}</p>
+            <p className="quiz-clue">Solo score · Unverified</p>
+          </>
         )}
 
         <div className="score-breakdown">
