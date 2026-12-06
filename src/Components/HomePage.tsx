@@ -24,6 +24,7 @@ import GuestBadge from "./GuestBadge";
 import PlayerIdentityBadges from "./PlayerIdentityBadges";
 import HomeDiscovery, { HomeDiscoverySearch } from "./HomeDiscovery";
 import { useUtcGoalDay } from "../hooks/useUtcGoalDay";
+import { homeIntro, homeTagline } from "../lib/homeCopy";
 
 type HomePageProps = {
   session: Session | null;
@@ -177,10 +178,8 @@ function HomePage({
             ))}
           </div>
           <p className="eyebrow">StanZer</p>
-          <h1>Prove you're a superfan.</h1>
-          <p>
-            Guess the track. Master the album. Challenge your friends.
-          </p>
+          <h1>{homeTagline}</h1>
+          <p>{homeIntro}</p>
           <HomeDiscoverySearch navigate={onDiscover} />
           <div className="hero-buttons">
             <button

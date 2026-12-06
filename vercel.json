@@ -7,9 +7,10 @@
   },
   "routes": [
     { "handle": "filesystem" },
+    { "src": "/", "dest": "/index.html" },
     { "src": "/((?:artists|albums)(?:/[a-z0-9-]+)?)/?", "dest": "/$1/index.html", "check": true },
     { "src": "/(?:artists|albums)(?:/.*)?", "dest": "/catalog-not-found.html", "status": 404 },
     { "src": "/api(?:/.*)?", "status": 404 },
-    { "src": "/.*", "dest": "/index.html" }
+    { "src": "/.*", "dest": "/app-shell.html" }
   ]
 }

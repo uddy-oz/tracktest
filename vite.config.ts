@@ -4,8 +4,10 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { catalogDocument, catalogRobots, catalogSitemap } from './tools/public-catalog-html.ts'
 import { catalogPaths } from './src/lib/publicCatalog.ts'
+import { isHomeRequest, renderPublicHome } from './tools/public-home-html.ts'
 
 const notFound = 'catalog-not-found.html'
+const appShell = 'app-shell.html'
 const catalogRequests = /^\/(?:artists|albums)(?:\/|$)/
 const fillPage = (template: string, page: ReturnType<typeof catalogDocument>) => template
   .replace('<!-- catalog-head -->', () => page.head)
@@ -16,6 +18,9 @@ function publicCatalog(): Plugin {
   return {
     name: 'stanzer-public-catalog',
     enforce: 'post',
+    transformIndexHtml(html, context) {
+      return context.server && isHomeRequest(context.originalUrl) ? renderPublicHome(html) : html
+    },
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const path = (req.url ?? '').split('?')[0].replace(/\/$/, '')
@@ -47,10 +52,22 @@ function publicCatalog(): Plugin {
           res.end(html)
         } catch (error) { next(error) }
       })
+      return () => {
+        server.middlewares.use((req, _res, next) => {
+          // Vite has already resolved the SPA fallback; keep homepage markup off other routes.
+          if (req.url === '/index.html' && !isHomeRequest(req.originalUrl)) req.url = `/${appShell}`
+          next()
+        })
+      }
     },
     generateBundle: {
       order: 'post',
       handler(_, bundle) {
+        const app = bundle['index.html']
+        if (!app || app.type !== 'asset') throw new Error('App HTML template is missing')
+        const appTemplate = String(app.source)
+        this.emitFile({ type: 'asset', fileName: appShell, source: appTemplate })
+        app.source = renderPublicHome(appTemplate)
         const template = bundle['catalog.html']
         if (!template || template.type !== 'asset') throw new Error('Catalog HTML template is missing')
         const html = String(template.source)
